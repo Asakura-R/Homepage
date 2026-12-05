@@ -281,7 +281,7 @@ function SceneNode({ node }: { node: SceneViewItem["node"] }) {
         <Tag>
           {node.items.map((item, k) => (
             <li key={k}>
-              <Inline text={item.text} />
+              <LineText line={item} />
             </li>
           ))}
         </Tag>
@@ -311,11 +311,17 @@ function Lines({ lines }: { lines: BranchLine[] }) {
       {lines.map((line, k) => (
         <Fragment key={k}>
           {k > 0 && <br />}
-          <Inline text={line.text} />
+          <LineText line={line} />
         </Fragment>
       ))}
     </>
   );
+}
+
+/** 1行分の文。行末の [set …] で値が変わることがあるので、{=…} はその行の時点の値で出す */
+function LineText({ line }: { line: BranchLine }) {
+  const text = <Inline text={line.text} />;
+  return line.vars ? <VarsContext.Provider value={line.vars}>{text}</VarsContext.Provider> : text;
 }
 
 /* --------------------------------------------------------------------------
