@@ -4,22 +4,24 @@
    フラグはすべて「数」として持つ。ON は 1、OFF は 0。
    一度も設定していないフラグは 0（OFF）として扱う。
 
-   ■ フラグを変える（選択肢の行末、または場面の中の行に書く）
+   ■ フラグを変える（選択肢の先頭か行末、または場面の中の行に書く）
      [set 鍵]          鍵 を ON にする
      [unset 鍵]        鍵 を OFF にする
      [好感度 +1]       好感度 を 1 増やす
      [所持金 -500]     所持金 を 500 減らす
      [所持金 = 1000]   所持金 を 1000 にする
+     [残り時間 -0.5]   小数も使える（0.5 時間 = 30 分 など）
 
-   ■ 条件（選択肢の行末、または場面の中の行頭に書く）
+   ■ 条件（選択肢の先頭か行末、または場面の中の行頭に書く）
      [if 鍵]                 鍵 が ON のとき
      [if !鍵]                鍵 が OFF のとき
      [if 好感度 >= 3]        比較は >= <= > < == != が使える
      [if 鍵 and 好感度 >= 3] and（かつ）/ or（または）でつなげる
+                             [if 鍵 and if 好感度 >= 3] のように if を重ねてもよい
      [lock 鍵 "鍵が必要"]    選択肢用。条件に合わないときは隠さず、押せない状態で見せる
                              "" の中は押せない理由として添える（省略できる）
 
-   全角の ＋ － ＝ ＞ ＜ ！ や全角数字でも書ける。
+   全角の ＋ － ＝ ＞ ＜ ！ ． や全角数字でも書ける。
    -------------------------------------------------------------------------- */
 
 export type Vars = Record<string, number>;
@@ -46,6 +48,7 @@ export type Command =
 export function normalize(s: string) {
   return s
     .replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0))
+    .replace(/(\d)[．。](?=\d)/g, "$1.")
     .replace(/＋/g, "+")
     .replace(/[－−](?=\s*\d)/g, "-")
     .replace(/＝/g, "=")
@@ -56,6 +59,9 @@ export function normalize(s: string) {
     .replace(/　/g, " ")
     .trim();
 }
+
+/** 数（整数と小数。0.5 / .5 / -1.5 など） */
+const NUM = "(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
 
 /** フラグの名前に使えない文字（空白・括弧・演算子） */
 const NAME = "[^\\s\\[\\]!<>=+\\-\"]+";
@@ -75,7 +81,8 @@ export function parseCondition(raw: string): Cond | { error: string } {
     const andParts = splitBy(orPart, /\s+(?:and|かつ)\s+|\s*&&\s*/i);
     const ands: Cond[] = [];
     for (const part of andParts) {
-      const c = parseAtom(part.trim());
+      // 「A and if B」のように if を重ねて書いても読めるように
+      const c = parseAtom(part.trim().replace(/^if\s+/i, ""));
       if ("error" in c) return c;
       ands.push(c);
     }
@@ -96,7 +103,7 @@ function parseAtom(s: string): Cond | { error: string } {
     return "error" in inner ? inner : { op: "not", item: inner };
   }
 
-  const cmp = s.match(new RegExp(`^(${NAME})\\s*(>=|<=|==|!=|=|>|<)\\s*(-?\\d+)$`));
+  const cmp = s.match(new RegExp(`^(${NAME})\\s*(>=|<=|==|!=|=|>|<)\\s*(-?${NUM})$`));
   if (cmp) {
     const op = (cmp[2] === "=" ? "==" : cmp[2]) as Comparator;
     return { op: "cmp", name: cmp[1], cmp: op, value: Number(cmp[3]) };
@@ -137,13 +144,13 @@ export function parseCommand(rawInside: string): Command | { error: string } | n
   const unset = s.match(new RegExp(`^unset\\s+(${NAME})$`, "i"));
   if (unset) return { type: "effect", effect: { kind: "assign", name: unset[1], value: 0 } };
 
-  const add = s.match(new RegExp(`^(${NAME})\\s*([+-])\\s*(\\d+)$`));
+  const add = s.match(new RegExp(`^(${NAME})\\s*([+-])\\s*(${NUM})$`));
   if (add) {
     const n = Number(add[3]);
     return { type: "effect", effect: { kind: "add", name: add[1], value: add[2] === "-" ? -n : n } };
   }
 
-  const assign = s.match(new RegExp(`^(${NAME})\\s*=\\s*(-?\\d+)$`));
+  const assign = s.match(new RegExp(`^(${NAME})\\s*=\\s*(-?${NUM})$`));
   if (assign) return { type: "effect", effect: { kind: "assign", name: assign[1], value: Number(assign[2]) } };
 
   // [save] は分岐全体の指定なので、文や選択肢と同じ行には書けない
@@ -232,7 +239,9 @@ export function applyEffects(effects: Effect[], vars: Vars): Vars {
   if (!effects.length) return vars;
   const next = { ...vars };
   for (const e of effects) {
-    next[e.name] = e.kind === "assign" ? e.value : valueOf(next, e.name) + e.value;
+    const v = e.kind === "assign" ? e.value : valueOf(next, e.name) + e.value;
+    // 0.1 + 0.2 = 0.30000000000000004 のような小数の誤差を丸める
+    next[e.name] = Math.round(v * 1e9) / 1e9;
   }
   return next;
 }

@@ -40,9 +40,11 @@ import type { Cond, Effect, Vars } from "./branchLogic";
    - **太字** *斜体* [文字](URL) {大:文字} {=フラグ} … 文中の記号は lib/branchInline.ts
 
    ■ フラグ（書き方の詳細は lib/branchLogic.ts）
-   - 選択肢の行末に [set 鍵] [好感度 +1] などを書くと、選んだときにフラグが変わる
-   - 選択肢の行末に [if 条件] を書くと、条件に合うときだけ出る（合わなければ隠れる）
-   - 選択肢の行末に [lock 条件 "理由"] を書くと、条件に合わないときは押せない状態で見せる
+   - 選択肢に [set 鍵] [好感度 +1] などを書くと、選んだときにフラグが変わる
+   - 選択肢に [if 条件] を書くと、条件に合うときだけ出る（合わなければ隠れる）
+   - 選択肢に [lock 条件 "理由"] を書くと、条件に合わないときは押せない状態で見せる
+   - 選択肢の命令は「-> [if 鍵] 扉を開ける : 部屋」のように先頭にも、
+     「-> 扉を開ける : 部屋 [if 鍵]」のように行末にも書ける（両方に分けてもよい）
    - 場面の中で [set 鍵] などだけの行を書くと、その場面に来たときにフラグが変わる
    - 場面の中の行頭に [if 条件] を書くと、その行は条件に合うときだけ出る
    - 場面の中は上から順に処理する（変更より下の行は、変更後の値で判定・表示される）
@@ -232,9 +234,12 @@ export function parseBranch(source?: string): BranchStory {
     const choice = trimmed.match(CHOICE_LINE);
     if (choice) {
       flush();
-      // 行末の [ … ] を先に取り出す（理由の文にコロンがあっても困らないように）
-      const tail = takeTrailingCommands(choice[1]);
-      tail.errors.forEach((e) => errors.push(`${lineNo}行目：${e}`));
+      // 命令は「-> [if 条件] 表示文 : 行き先」のように先頭にも、行末にも書ける。
+      // 先頭 → 行末の順に取り出してから、残りを表示文と行き先に分ける
+      // （理由の文にコロンがあっても困らないように、命令を先に取り除く）
+      const lead = takeLeadingCommands(choice[1]);
+      const tail = takeTrailingCommands(lead.rest);
+      [...lead.errors, ...tail.errors].forEach((e) => errors.push(`${lineNo}行目：${e}`));
 
       const body = tail.rest;
       // 表示文にコロンが含まれていてもいいように、最後の区切りで分ける
@@ -252,7 +257,7 @@ export function parseBranch(source?: string): BranchStory {
       check(label, lineNo);
 
       const c: BranchChoice = { label, target, effects: [], showIf: [], locks: [] };
-      for (const cmd of tail.commands) {
+      for (const cmd of [...lead.commands, ...tail.commands]) {
         if (cmd.type === "if") c.showIf.push(cmd.cond);
         else if (cmd.type === "lock") c.locks.push({ cond: cmd.cond, message: cmd.message });
         else c.effects.push(cmd.effect);
