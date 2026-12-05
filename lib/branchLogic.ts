@@ -16,7 +16,8 @@
      [if 鍵]                 鍵 が ON のとき
      [if !鍵]                鍵 が OFF のとき
      [if 好感度 >= 3]        比較は >= <= > < == != が使える
-     [if 鍵 and 好感度 >= 3] and（かつ）/ or（または）でつなげる
+     [if 鍵 and 好感度 >= 3] and（かつ）/ or（または）でつなげる。and が先にまとまる
+     [if 事件 and (!A or !B)] かっこで、まとまりを変えられる（全角の（）でもよい）
                              [if 鍵 and if 好感度 >= 3] のように if を重ねてもよい
      [lock 鍵 "鍵が必要"]    選択肢用。条件に合わないときは隠さず、押せない状態で見せる
                              "" の中は押せない理由として添える（省略できる）
@@ -55,6 +56,8 @@ export function normalize(s: string) {
     .replace(/＞/g, ">")
     .replace(/＜/g, "<")
     .replace(/！/g, "!")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
     .replace(/[“”＂]/g, '"')
     .replace(/　/g, " ")
     .trim();
@@ -64,7 +67,7 @@ export function normalize(s: string) {
 const NUM = "(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
 
 /** フラグの名前に使えない文字（空白・括弧・演算子） */
-const NAME = "[^\\s\\[\\]!<>=+\\-\"]+";
+const NAME = "[^\\s\\[\\]()!<>=+\\-\"]+";
 const NAME_ONLY = new RegExp(`^${NAME}$`);
 
 /* --------------------------------------------------------------------------
@@ -74,6 +77,7 @@ const NAME_ONLY = new RegExp(`^${NAME}$`);
 export function parseCondition(raw: string): Cond | { error: string } {
   const src = normalize(raw);
   if (!src) return { error: "条件が空です" };
+  if (!balanced(src)) return { error: `条件「${src}」のかっこの数が合っていません` };
 
   const orParts = splitBy(src, /\s+(?:or|または)\s+|\s*\|\|\s*/i);
   const ors: Cond[] = [];
@@ -91,8 +95,48 @@ export function parseCondition(raw: string): Cond | { error: string } {
   return ors.length === 1 ? ors[0] : { op: "or", items: ors };
 }
 
+/** かっこの外側にある and / or だけで分ける（「A and (B or C)」の B or C は分けない） */
 function splitBy(s: string, re: RegExp) {
-  return s.split(re).filter((p) => p.trim() !== "");
+  const sticky = new RegExp(re.source, re.flags.replace("g", "") + "y");
+  const parts: string[] = [];
+  let depth = 0;
+  let last = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "(") depth++;
+    else if (c === ")") depth--;
+    else if (depth === 0) {
+      sticky.lastIndex = i;
+      const m = sticky.exec(s);
+      if (m && m[0].length) {
+        parts.push(s.slice(last, i));
+        i += m[0].length - 1;
+        last = i + 1;
+      }
+    }
+  }
+  parts.push(s.slice(last));
+  return parts.filter((p) => p.trim() !== "");
+}
+
+function balanced(s: string) {
+  let depth = 0;
+  for (const c of s) {
+    if (c === "(") depth++;
+    else if (c === ")" && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+/** s が全体で1組のかっこに包まれているか（「(A) and (B)」は包まれていない） */
+function wrapped(s: string) {
+  if (!s.startsWith("(") || !s.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    else if (s[i] === ")" && --depth === 0 && i < s.length - 1) return false;
+  }
+  return true;
 }
 
 function parseAtom(s: string): Cond | { error: string } {
@@ -102,6 +146,9 @@ function parseAtom(s: string): Cond | { error: string } {
     const inner = parseAtom(s.slice(1).trim());
     return "error" in inner ? inner : { op: "not", item: inner };
   }
+
+  // (A or B) のようにかっこでまとめたもの
+  if (wrapped(s)) return parseCondition(s.slice(1, -1));
 
   const cmp = s.match(new RegExp(`^(${NAME})\\s*(>=|<=|==|!=|=|>|<)\\s*(-?${NUM})$`));
   if (cmp) {

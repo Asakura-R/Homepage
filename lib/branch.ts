@@ -43,10 +43,13 @@ import type { Cond, Effect, Vars } from "./branchLogic";
    - 選択肢に [set 鍵] [好感度 +1] などを書くと、選んだときにフラグが変わる
    - 選択肢に [if 条件] を書くと、条件に合うときだけ出る（合わなければ隠れる）
    - 選択肢に [lock 条件 "理由"] を書くと、条件に合わないときは押せない状態で見せる
-   - 選択肢の命令は「-> [if 鍵] 扉を開ける : 部屋」のように先頭にも、
-     「-> 扉を開ける : 部屋 [if 鍵]」のように行末にも書ける（両方に分けてもよい）
+   - 選択肢の命令は「[if 鍵] -> 扉を開ける : 部屋」のように矢印の前にも、
+     「-> [if 鍵] 扉を開ける : 部屋」のように矢印の後ろにも、
+     「-> 扉を開ける : 部屋 [if 鍵]」のように行末にも書ける（分けて書いてもよい）
    - 場面の中で [set 鍵] などだけの行を書くと、その場面に来たときにフラグが変わる
    - 場面の中の行頭に [if 条件] を書くと、その行は条件に合うときだけ出る
+   - 場面の中の行末に [set 鍵] などを書くと、その行が表示されたときにフラグが変わる
+     （「[if 鍵] 扉が開いた。[set 入室]」→ 鍵があって、この行が出たときだけ 入室 が ON）
    - 場面の中は上から順に処理する（変更より下の行は、変更後の値で判定・表示される）
 
    ■ 途中保存
@@ -57,7 +60,14 @@ import type { Cond, Effect, Vars } from "./branchLogic";
    全角の「＃」「→」「：」「＞」でも書けるようにしてある。
    -------------------------------------------------------------------------- */
 
-export type BranchLine = { text: string; cond?: Cond[] };
+export type BranchLine = {
+  text: string;
+  cond?: Cond[];
+  /** この行が表示されたときに起きるフラグの変更（「[if 鍵] 文 [set 発見]」の行末の命令） */
+  effects?: Effect[];
+  /** 表示するときに使う、その行の時点のフラグ（runScene が付ける） */
+  vars?: Vars;
+};
 
 export type BranchNode =
   | { kind: "text"; lines: BranchLine[] }
@@ -231,15 +241,17 @@ export function parseBranch(source?: string): BranchStory {
 
     /* ---------------- 選択肢 ---------------- */
 
-    const choice = trimmed.match(CHOICE_LINE);
+    // 命令は「[if 条件] -> 表示文 : 行き先」「-> [if 条件] 表示文 : 行き先」のように
+    // 矢印の前にも後ろにも、行末にも書ける。
+    // 前 → 後ろ → 行末の順に取り出してから、残りを表示文と行き先に分ける
+    // （理由の文にコロンがあっても困らないように、命令を先に取り除く）
+    const pre = takeLeadingCommands(trimmed);
+    const choice = pre.rest.match(CHOICE_LINE);
     if (choice) {
       flush();
-      // 命令は「-> [if 条件] 表示文 : 行き先」のように先頭にも、行末にも書ける。
-      // 先頭 → 行末の順に取り出してから、残りを表示文と行き先に分ける
-      // （理由の文にコロンがあっても困らないように、命令を先に取り除く）
       const lead = takeLeadingCommands(choice[1]);
       const tail = takeTrailingCommands(lead.rest);
-      [...lead.errors, ...tail.errors].forEach((e) => errors.push(`${lineNo}行目：${e}`));
+      [...pre.errors, ...lead.errors, ...tail.errors].forEach((e) => errors.push(`${lineNo}行目：${e}`));
 
       const body = tail.rest;
       // 表示文にコロンが含まれていてもいいように、最後の区切りで分ける
@@ -257,7 +269,7 @@ export function parseBranch(source?: string): BranchStory {
       check(label, lineNo);
 
       const c: BranchChoice = { label, target, effects: [], showIf: [], locks: [] };
-      for (const cmd of [...lead.commands, ...tail.commands]) {
+      for (const cmd of [...pre.commands, ...lead.commands, ...tail.commands]) {
         if (cmd.type === "if") c.showIf.push(cmd.cond);
         else if (cmd.type === "lock") c.locks.push({ cond: cmd.cond, message: cmd.message });
         else c.effects.push(cmd.effect);
@@ -298,12 +310,32 @@ export function parseBranch(source?: string): BranchStory {
       scene().nodes.push({ kind: "effects", effects, cond: condOrUndef });
     }
 
-    const rest = head.rest;
+    let rest = head.rest;
 
-    // 「文 [if 鍵]」のように行末に書くと、読者にそのまま見えてしまう
-    if (rest && takeTrailingCommands(rest).commands.length) {
-      warnings.push(`${lineNo}行目：行末の [ … ] は選択肢の行でだけ使えます。場面の中では行頭に書いてください（いまは文字として表示されます）`);
+    // 行末の [set 鍵] などは「この行が表示されたら、フラグを変える」
+    // 行末の [if …] [lock …] は場面の中では使えない（読者にそのまま見えてしまう）
+    let lineEffects: Effect[] = [];
+    if (rest) {
+      const t = takeTrailingCommands(rest);
+      if (t.commands.length && t.commands.every((c) => c.type === "effect") && t.rest) {
+        t.errors.forEach((e) => errors.push(`${lineNo}行目：${e}`));
+        lineEffects = t.commands.map((c) => (c as { effect: Effect }).effect);
+        lineEffects.forEach((e) => (assigned.add(e.name), seen.add(e.name)));
+        rest = t.rest;
+      } else if (t.commands.length) {
+        warnings.push(`${lineNo}行目：行末の [if …] [lock …] は選択肢の行でだけ使えます。場面の中では行頭に書いてください（いまは文字として表示されます）`);
+      }
     }
+
+    // [ ] の付け忘れ（「if 鍵 文」と書くと、そのまま文字として表示される）
+    if (rest && /^if\s/i.test(rest)) {
+      warnings.push(`${lineNo}行目：「if …」が [ ] で囲まれていないため、文字として表示されます。条件にするなら [if …] と書いてください`);
+    }
+
+    /** 見出し・水平線・画像のように1行で1つのものは、行末の命令をその直後に置く */
+    const pushLineEffects = () => {
+      if (lineEffects.length) scene().nodes.push({ kind: "effects", effects: lineEffects, cond: condOrUndef });
+    };
 
     if (!rest) {
       if (cond.length && !effects.length) {
@@ -320,12 +352,14 @@ export function parseBranch(source?: string): BranchStory {
       const level = heading[1].length === 2 ? 2 : 3;
       check(heading[2], lineNo);
       scene().nodes.push({ kind: "heading", level, text: heading[2].trim(), cond: condOrUndef });
+      pushLineEffects();
       return;
     }
 
     if (HR_LINE.test(rest)) {
       flush();
       scene().nodes.push({ kind: "hr", cond: condOrUndef });
+      pushLineEffects();
       return;
     }
 
@@ -335,6 +369,7 @@ export function parseBranch(source?: string): BranchStory {
       const src = safeImageSrc(image[2]);
       if (!src) {
         warnings.push(`${lineNo}行目：画像のURL「${image[2]}」は使えません。https:// で始まるURLにしてください（画像は表示されません）`);
+        pushLineEffects();
         return;
       }
       const caption = image[3]?.trim();
@@ -346,6 +381,7 @@ export function parseBranch(source?: string): BranchStory {
         caption: caption || undefined,
         cond: condOrUndef,
       });
+      pushLineEffects();
       return;
     }
 
@@ -363,6 +399,7 @@ export function parseBranch(source?: string): BranchStory {
       (buffer as unknown as { items: BranchLine[] }).items.push({
         text: item,
         cond: itemCond.length ? itemCond : undefined,
+        effects: lineEffects.length ? lineEffects : undefined,
       });
       return;
     }
@@ -380,6 +417,7 @@ export function parseBranch(source?: string): BranchStory {
     (buffer as unknown as { lines: BranchLine[] }).lines.push({
       text,
       cond: lineCond.length ? lineCond : undefined,
+      effects: lineEffects.length ? lineEffects : undefined,
     });
   });
 
@@ -455,15 +493,21 @@ export function runScene(scene: BranchScene, before: Vars) {
       continue;
     }
 
-    if (node.kind === "text" || node.kind === "quote") {
-      const lines = node.lines.filter((l) => evalAll(l.cond, vars));
-      if (lines.length) view.push({ node: { ...node, lines }, vars });
-      continue;
-    }
-
-    if (node.kind === "list") {
-      const items = node.items.filter((l) => evalAll(l.cond, vars));
-      if (items.length) view.push({ node: { ...node, items }, vars });
+    if (node.kind === "text" || node.kind === "quote" || node.kind === "list") {
+      // 1行ずつ上から判定する。行末の [set …] は、その行より下の行から効く
+      const startVars = vars;
+      const shown: BranchLine[] = [];
+      for (const l of node.kind === "list" ? node.items : node.lines) {
+        if (!evalAll(l.cond, vars)) continue;
+        shown.push({ ...l, vars });
+        if (l.effects?.length) vars = applyEffects(l.effects, vars);
+      }
+      if (shown.length) {
+        view.push({
+          node: node.kind === "list" ? { ...node, items: shown } : { ...node, lines: shown },
+          vars: startVars,
+        });
+      }
       continue;
     }
 
