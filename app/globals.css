@@ -522,6 +522,41 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 
 .branch-trail::before { content: "→ "; }
 
+/* 読者の入力欄（[input 名前 "質問"]）。お問い合わせフォームと同じ線の色にそろえる */
+.branch-input { margin: 1.6em 0 0.4em; }
+
+.branch-input label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13.5px;
+  color: var(--sub);
+}
+
+.branch-input input {
+  width: 100%;
+  max-width: 22em;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 16px; /* 16px 未満だと iPhone で入力時に画面が拡大される */
+  color: var(--heading);
+  background: var(--surface);
+  border: 0.5px solid var(--field-border);
+  border-radius: 0;
+}
+
+.branch-input input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.branch-input input::placeholder { color: var(--faint); }
+
+/* 通り過ぎた場面では、入力した値を文字として残す */
+.prose .branch-input-done {
+  margin: 1.2em 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.branch-input-value { color: var(--heading); }
+
 /* 選択肢。押せるものなので機能色（ティール）で反応させる */
 .prose .branch-choices {
   list-style: none;
@@ -586,6 +621,7 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 
 /* 結末 */
 .branch-end { margin-top: 2em; text-align: center; }
+
 .branch-end-actions {
   display: flex;
   flex-wrap: wrap;
