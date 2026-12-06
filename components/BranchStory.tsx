@@ -1,11 +1,21 @@
 "use client";
 
-import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { advance, choiceState, firstPath, MAX_STEPS, picksOf, replay, retreat, runScene } from "@/lib/branch";
-import type { BranchChoice, BranchLine, BranchStep, BranchStory as Story, SceneViewItem } from "@/lib/branch";
-import { valueOf } from "@/lib/branchLogic";
-import type { Vars } from "@/lib/branchLogic";
+import {
+  advance,
+  choiceState,
+  collectInputs,
+  firstPath,
+  MAX_STEPS,
+  picksOf,
+  replay,
+  retreat,
+  runScene,
+} from "@/lib/branch";
+import type { BranchChoice, BranchLine, BranchNode, BranchStep, BranchStory as Story, SceneViewItem } from "@/lib/branch";
+import { formatValue, INPUT_MAX, truthy, valueOf } from "@/lib/branchLogic";
+import type { ValueType, Vars } from "@/lib/branchLogic";
 import { parseInline } from "@/lib/branchInline";
 import type { InlineNode } from "@/lib/branchInline";
 import { clearPicks, loadPicks, savePicks, SAVE_DAYS, sweepExpired } from "@/lib/branchSave";
@@ -25,6 +35,10 @@ import { clearPicks, loadPicks, savePicks, SAVE_DAYS, sweepExpired } from "@/lib
 
 /** {=名前} を表示するときに使う、その時点のフラグ */
 const VarsContext = createContext<Vars>({});
+/** 変数の種類（まだ設定されていないリストを「なし」と表示するため） */
+const TypesContext = createContext<Record<string, ValueType>>({});
+
+type InputNode = Extract<BranchNode, { kind: "input" }>;
 
 export function BranchStory({
   story,
@@ -37,6 +51,8 @@ export function BranchStory({
   saveKey?: string;
 }) {
   const [path, setPath] = useState<BranchStep[]>(() => firstPath(story));
+  /** いまの場面の入力欄に、読者が打ち込んでいる途中の値 */
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const lastRef = useRef<HTMLDivElement>(null);
   /** 読者が選んだ・戻ったときだけ、新しい場面へ視線を移す（続きを復元したときは動かさない） */
   const moved = useRef(false);
@@ -75,120 +91,193 @@ export function BranchStory({
     el.focus({ preventScroll: true });
   }, [path]);
 
-  const go = (next: BranchStep[]) => {
+  const go = (next: BranchStep[], nextDrafts: Record<string, string> = {}) => {
     if (next === path) return;
     moved.current = true;
     setPath(next);
+    setDrafts(nextDrafts);
     if (saveKey) savePicks(saveKey, story.start, picksOf(next));
   };
 
-  const choose = (choice: BranchChoice, leaving: Vars) => go(advance(path, choice, leaving));
-  const back = () => go(retreat(path));
+  const choose = (choice: BranchChoice, view: SceneViewItem[], leaving: Vars) =>
+    go(advance(path, choice, leaving, collectInputs(view, drafts, leaving)));
+  // 戻ったときは、その場面で入力していた値を入力欄に戻しておく
+  const back = () => go(retreat(path), path[path.length - 2]?.inputs ?? {});
   const restart = () => {
     if (saveKey) clearPicks(saveKey);
     go(firstPath(story));
   };
 
   return (
-    <section className="branch" aria-label="選んで読み進める文章">
-      {path.map((step, i) => {
-        const run = runs[i];
-        if (!run) return null;
+    <TypesContext.Provider value={story.types}>
+      <section className="branch" aria-label="選んで読み進める文章">
+        {path.map((step, i) => {
+          const run = runs[i];
+          if (!run) return null;
 
-        const isLast = i === path.length - 1;
+          const isLast = i === path.length - 1;
 
-        // 行き先の壊れた選択肢は読者には出さない（下書きプレビューで警告する）
-        const choices = run.scene.choices
-          .filter((c) => story.scenes[c.target])
-          .map((c) => ({ choice: c, ...choiceState(c, run.after) }))
-          .filter((c) => c.state !== "hidden");
+          // 行き先の壊れた選択肢は読者には出さない（下書きプレビューで警告する）
+          const choices = run.scene.choices
+            .filter((c) => story.scenes[c.target])
+            .map((c) => ({ choice: c, ...choiceState(c, run.after) }))
+            .filter((c) => c.state !== "hidden");
 
-        const isEnding = choices.length === 0 || path.length >= MAX_STEPS;
-        // 選択肢はあるのに、すべて押せない（書き手の想定外で行き詰まった）
-        const isStuck = !isEnding && choices.every((c) => c.state === "locked");
+          const isEnding = choices.length === 0 || path.length >= MAX_STEPS;
+          // 選択肢はあるのに、すべて押せない（書き手の想定外で行き詰まった）
+          const isStuck = !isEnding && choices.every((c) => c.state === "locked");
 
-        return (
-          <div
-            key={i}
-            className="branch-scene"
-            ref={isLast ? lastRef : undefined}
-            tabIndex={isLast ? -1 : undefined}
-          >
-            {run.view.map((item, j) => (
-              <SceneItem key={j} item={item} />
-            ))}
+          return (
+            <div
+              key={i}
+              className="branch-scene"
+              ref={isLast ? lastRef : undefined}
+              tabIndex={isLast ? -1 : undefined}
+            >
+              {run.view.map((item, j) =>
+                item.node.kind === "input" ? (
+                  <InputField
+                    key={j}
+                    node={item.node}
+                    live={isLast && !isEnding}
+                    value={
+                      isLast
+                        ? drafts[item.node.name] ?? ""
+                        : step.inputs?.[item.node.name] ?? stringOf(valueOf(run.after, item.node.name))
+                    }
+                    onChange={(v) => setDrafts((d) => ({ ...d, [(item.node as InputNode).name]: v }))}
+                  />
+                ) : (
+                  <SceneItem key={j} item={item} />
+                )
+              )}
 
-            {/* 通り過ぎた場面には、選んだものだけを残す */}
-            {!isLast && step.chosen && (
-              <p className="branch-trail">
-                <span className="sr-only">選んだもの：</span>
+              {/* 通り過ぎた場面には、選んだものだけを残す */}
+              {!isLast && step.chosen && (
+                <p className="branch-trail">
+                  <span className="sr-only">選んだもの：</span>
+                  <VarsContext.Provider value={run.after}>
+                    <Inline text={step.chosen} links={false} />
+                  </VarsContext.Provider>
+                </p>
+              )}
+
+              {isLast && !isEnding && (
                 <VarsContext.Provider value={run.after}>
-                  <Inline text={step.chosen} links={false} />
+                  <ul className="branch-choices" aria-label="選択肢">
+                    {choices.map(({ choice, ...state }, k) => (
+                      <li key={k}>
+                        {state.state === "open" ? (
+                          <button type="button" onClick={() => choose(choice, run.view, run.after)}>
+                            {/* ボタンの中にリンクは置けないので、リンクは文字だけにする */}
+                            <Inline text={choice.label} links={false} />
+                          </button>
+                        ) : (
+                          <button type="button" className="is-locked" disabled>
+                            <Inline text={choice.label} links={false} />
+                            {state.state === "locked" && state.message && (
+                              <span className="branch-lock-reason">
+                                <Inline text={state.message} links={false} />
+                              </span>
+                            )}
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
                 </VarsContext.Provider>
-              </p>
-            )}
+              )}
 
-            {isLast && !isEnding && (
-              <VarsContext.Provider value={run.after}>
-                <ul className="branch-choices" aria-label="選択肢">
-                  {choices.map(({ choice, ...state }, k) => (
-                    <li key={k}>
-                      {state.state === "open" ? (
-                        <button type="button" onClick={() => choose(choice, run.after)}>
-                          {/* ボタンの中にリンクは置けないので、リンクは文字だけにする */}
-                          <Inline text={choice.label} links={false} />
-                        </button>
-                      ) : (
-                        <button type="button" className="is-locked" disabled>
-                          <Inline text={choice.label} links={false} />
-                          {state.state === "locked" && state.message && (
-                            <span className="branch-lock-reason">
-                              <Inline text={state.message} links={false} />
-                            </span>
-                          )}
-                        </button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </VarsContext.Provider>
-            )}
-
-            {isLast && (isEnding || isStuck) && (
-              <div className="branch-end">
-                {/* 画面には出さず、読み上げのときだけ結末だと伝える */}
-                {isEnding && <p className="sr-only">おわり</p>}
-                <div className="branch-end-actions">
-                  <button type="button" onClick={restart}>
-                    最初から読む
-                  </button>
-                  {path.length > 1 && (
-                    <button type="button" onClick={back}>
-                      ひとつ前に戻る
+              {isLast && (isEnding || isStuck) && (
+                <div className="branch-end">
+                  {/* 画面には出さず、読み上げのときだけ結末だと伝える */}
+                  {isEnding && <p className="sr-only">おわり</p>}
+                  <div className="branch-end-actions">
+                    <button type="button" onClick={restart}>
+                      最初から読む
                     </button>
-                  )}
+                    {path.length > 1 && (
+                      <button type="button" onClick={back}>
+                        ひとつ前に戻る
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {isLast && !isEnding && !isStuck && path.length > 1 && (
-              <button type="button" className="branch-back" onClick={back}>
-                ひとつ前に戻る
-              </button>
-            )}
+              {isLast && !isEnding && !isStuck && path.length > 1 && (
+                <button type="button" className="branch-back" onClick={back}>
+                  ひとつ前に戻る
+                </button>
+              )}
 
-            {isLast && debug && (story.flags.length > 0 || story.save) && (
-              <FlagPanel
-                scene={run.scene.id}
-                flags={story.flags}
-                vars={run.after}
-                save={story.save}
-              />
-            )}
-          </div>
-        );
-      })}
-    </section>
+              {isLast && debug && (story.flags.length > 0 || story.save) && (
+                <FlagPanel
+                  scene={run.scene.id}
+                  flags={story.flags}
+                  types={story.types}
+                  vars={run.after}
+                  save={story.save}
+                />
+              )}
+            </div>
+          );
+        })}
+      </section>
+    </TypesContext.Provider>
+  );
+}
+
+function stringOf(v: unknown) {
+  return typeof v === "string" ? v : "";
+}
+
+/* --------------------------------------------------------------------------
+   読者の入力欄
+   通り過ぎた場面では、入力した値を文字として残す
+   -------------------------------------------------------------------------- */
+
+function InputField({
+  node,
+  live,
+  value,
+  onChange,
+}: {
+  node: InputNode;
+  live: boolean;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const id = useId();
+  const label = node.label ?? "入力してください";
+
+  if (!live) {
+    return (
+      <p className="branch-input-done">
+        <span className="branch-input-label">
+          {label}
+          {/* 「あなたの名前は？」のように記号で終わる質問には「：」を足さない */}
+          {/[？?：:]$/.test(label) ? " " : "："}
+        </span>
+        <span className="branch-input-value">{value || node.fallback || "（空欄）"}</span>
+      </p>
+    );
+  }
+
+  return (
+    <div className="branch-input">
+      <label htmlFor={id}>{label}</label>
+      <input
+        id={id}
+        type="text"
+        value={value}
+        maxLength={INPUT_MAX}
+        placeholder={node.fallback}
+        autoComplete="off"
+        enterKeyHint="done"
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
   );
 }
 
@@ -199,11 +288,13 @@ export function BranchStory({
 function FlagPanel({
   scene,
   flags,
+  types,
   vars,
   save,
 }: {
   scene: string;
   flags: string[];
+  types: Record<string, ValueType>;
   vars: Vars;
   save: boolean;
 }) {
@@ -220,10 +311,11 @@ function FlagPanel({
         <dl>
           {flags.map((name) => {
             const v = valueOf(vars, name);
+            const shown = formatValue(v, types[name]);
             return (
-              <div key={name} className={v !== 0 ? "is-on" : undefined}>
+              <div key={name} className={truthy(v) ? "is-on" : undefined}>
                 <dt>{name}</dt>
-                <dd>{v}</dd>
+                <dd>{typeof v === "string" || types[name] === "string" ? `「${shown}」` : shown}</dd>
               </div>
             );
           })}
@@ -301,6 +393,10 @@ function SceneNode({ node }: { node: SceneViewItem["node"] }) {
           )}
         </figure>
       );
+
+    case "input":
+      // 入力欄は InputField で表示する（いまの場面かどうかで出し方が変わるため）
+      return null;
   }
 }
 
@@ -338,29 +434,36 @@ const SIZE_CLASS = {
 
 function Inline({ text, links = true }: { text: string; links?: boolean }) {
   const vars = useContext(VarsContext);
-  return <>{renderInline(parseInline(text).nodes, links, vars)}</>;
+  const types = useContext(TypesContext);
+  return <>{renderInline(parseInline(text).nodes, links, vars, types)}</>;
 }
 
-function renderInline(nodes: InlineNode[], links: boolean, vars: Vars): ReactNode[] {
+function renderInline(
+  nodes: InlineNode[],
+  links: boolean,
+  vars: Vars,
+  types: Record<string, ValueType>
+): ReactNode[] {
   return nodes.map((n, k) => {
     switch (n.t) {
       case "text":
         return <Fragment key={k}>{n.v}</Fragment>;
       case "var":
-        // 1000 → 1,000 のように桁を区切る
-        return <Fragment key={k}>{valueOf(vars, n.name).toLocaleString("ja-JP")}</Fragment>;
+        // 数は 1,000 のように桁を区切り、リストは「鍵、回復薬×3」のようにつなぐ。
+        // 読者が入力した文字列も、React が必ずエスケープするのでそのまま出してよい
+        return <Fragment key={k}>{formatValue(valueOf(vars, n.name), types[n.name])}</Fragment>;
       case "strong":
-        return <strong key={k}>{renderInline(n.c, links, vars)}</strong>;
+        return <strong key={k}>{renderInline(n.c, links, vars, types)}</strong>;
       case "em":
-        return <em key={k}>{renderInline(n.c, links, vars)}</em>;
+        return <em key={k}>{renderInline(n.c, links, vars, types)}</em>;
       case "size":
         return (
           <span key={k} className={SIZE_CLASS[n.size]}>
-            {renderInline(n.c, links, vars)}
+            {renderInline(n.c, links, vars, types)}
           </span>
         );
       case "link": {
-        if (!links) return <Fragment key={k}>{renderInline(n.c, links, vars)}</Fragment>;
+        if (!links) return <Fragment key={k}>{renderInline(n.c, links, vars, types)}</Fragment>;
         const external = /^https?:\/\//i.test(n.href);
         return (
           <a
@@ -368,7 +471,7 @@ function renderInline(nodes: InlineNode[], links: boolean, vars: Vars): ReactNod
             href={n.href}
             {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
           >
-            {renderInline(n.c, links, vars)}
+            {renderInline(n.c, links, vars, types)}
           </a>
         );
       }
