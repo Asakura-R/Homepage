@@ -3,7 +3,8 @@ import type { BranchPick } from "./branch";
 /* --------------------------------------------------------------------------
    分岐の途中保存
 
-   読者のブラウザ（localStorage）に、選んできた選択肢の目印だけを記録する。
+   読者のブラウザ（localStorage）に、選んできた選択肢の目印だけを記録する
+   （入力欄がある場面では、読者が入力した値も）。
    サーバーには何も送らない。
 
    - [save] を書いた分岐だけが対象（lib/branch.ts）
@@ -48,9 +49,17 @@ function isRecord(x: unknown): x is SaveRecord {
         p &&
         typeof p === "object" &&
         typeof (p as BranchPick).label === "string" &&
-        typeof (p as BranchPick).target === "string"
+        typeof (p as BranchPick).target === "string" &&
+        validInputs((p as BranchPick).inputs)
     )
   );
+}
+
+/** 入力欄の値（なければよい。あれば 名前 → 文字列 の組だけ） */
+function validInputs(x: unknown) {
+  if (x === undefined) return true;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
+  return Object.values(x).every((v) => typeof v === "string");
 }
 
 function expired(record: SaveRecord, now: number) {

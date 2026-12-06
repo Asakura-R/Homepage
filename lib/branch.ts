@@ -1,12 +1,16 @@
 import { inlineToPlain, inlineVarNames, parseInline, safeImageSrc } from "./branchInline";
 import {
   applyEffects,
+  baseName,
+  cleanInput,
   condNames,
+  condUses,
+  effectType,
   evalAll,
   takeLeadingCommands,
   takeTrailingCommands,
 } from "./branchLogic";
-import type { Cond, Effect, Vars } from "./branchLogic";
+import type { Cond, Effect, ValueType, Vars } from "./branchLogic";
 
 /* --------------------------------------------------------------------------
    分岐ストーリーの記法を読み取る
@@ -51,6 +55,7 @@ import type { Cond, Effect, Vars } from "./branchLogic";
    - 場面の中の行末に [set 鍵] などを書くと、その行が表示されたときにフラグが変わる
      （「[if 鍵] 扉が開いた。[set 入室]」→ 鍵があって、この行が出たときだけ 入室 が ON）
    - 場面の中は上から順に処理する（変更より下の行は、変更後の値で判定・表示される）
+   - 文字列・リスト・読者の入力（[input 名前 "質問"]）も使える。書き方は lib/branchLogic.ts
 
    ■ 途中保存
    - 分岐の先頭（最初の場面より前）に [save] だけの行を書くと、その分岐は途中保存される
@@ -76,7 +81,9 @@ export type BranchNode =
   | { kind: "hr"; cond?: Cond[] }
   | { kind: "list"; ordered: boolean; items: BranchLine[] }
   | { kind: "image"; src: string; alt: string; caption?: string; cond?: Cond[] }
-  | { kind: "effects"; effects: Effect[]; cond?: Cond[] };
+  | { kind: "effects"; effects: Effect[]; cond?: Cond[] }
+  /** 読者の入力欄。入力した値は、この場面で選択肢を選んだときに変数に入る */
+  | { kind: "input"; name: string; label?: string; fallback?: string; cond?: Cond[] };
 
 export type BranchLock = { cond: Cond; message?: string };
 
@@ -102,6 +109,8 @@ export type BranchStory = {
   scenes: Record<string, BranchScene>;
   /** 使われているフラグの名前（出てきた順）。下書きプレビューでフラグの状態を見せるのに使う */
   flags: string[];
+  /** 変数をどの種類として使っているか（まだ設定されていない変数の表示に使う） */
+  types: Record<string, ValueType>;
   /** [save] が書かれていれば true。読者のブラウザに途中経過を保存する */
   save: boolean;
   /** 読者に見せると壊れる問題。下書きプレビューでだけ表示する */
@@ -140,10 +149,14 @@ export function parseBranch(source?: string): BranchStory {
   const assigned = new Set<string>();
   const seen = new Set<string>(); // 出てきた順に並べるため
   const referenced = new Map<string, number>(); // 名前 → 最初に出てきた行
+  /** 変数の種類の食い違いを見つけるため、名前 → 種類 → 最初に出てきた行 を集める */
+  const madeAs = new Map<string, Map<ValueType, number>>();
+  const usedAs: { name: string; type: ValueType; lineNo: number }[] = [];
+  const inputScenes = new Map<string, number>(); // 入力欄のある場面 → 行
 
   let save = false;
 
-  const empty = { start: "", scenes, flags: [], save, errors, warnings };
+  const empty = { start: "", scenes, flags: [], types: {}, save, errors, warnings };
   if (!source?.trim()) {
     errors.push("分岐の本文が空です");
     return empty;
@@ -173,14 +186,33 @@ export function parseBranch(source?: string): BranchStory {
     }
   };
   const referConds = (conds: Cond[], lineNo: number) => {
-    for (const c of conds) refer(condNames(c), lineNo);
+    for (const c of conds) {
+      refer(condNames(c), lineNo);
+      for (const [name, type] of condUses(c)) usedAs.push({ name, type, lineNo });
+    }
+  };
+
+  /** 変数を変える命令を記録する（書き間違いと種類の食い違いの確認用） */
+  const made = (name: string, type: ValueType | null, lineNo: number) => {
+    assigned.add(name);
+    seen.add(name);
+    if (!type) return;
+    const m = madeAs.get(name) ?? new Map<ValueType, number>();
+    if (!m.has(type)) m.set(type, lineNo);
+    madeAs.set(name, m);
+  };
+  const noteEffects = (effects: Effect[], lineNo: number) => {
+    for (const e of effects) {
+      made(e.name, effectType(e), lineNo);
+      if (e.kind === "copy") refer([baseName(e.from)], lineNo);
+    }
   };
 
   /** 文中の記号を確かめ、問題があれば行番号付きで警告に回す */
   const check = (text: string, lineNo: number) => {
     const { nodes, issues } = parseInline(text);
     for (const issue of issues) warnings.push(`${lineNo}行目：${issue}`);
-    refer(inlineVarNames(nodes), lineNo);
+    refer([...inlineVarNames(nodes)].map(baseName), lineNo);
   };
 
   /** 「- [if 鍵] 項目」「> [if 鍵] 文」のように、記号のあとに書かれた条件を取り出す */
@@ -272,11 +304,12 @@ export function parseBranch(source?: string): BranchStory {
       for (const cmd of [...pre.commands, ...lead.commands, ...tail.commands]) {
         if (cmd.type === "if") c.showIf.push(cmd.cond);
         else if (cmd.type === "lock") c.locks.push({ cond: cmd.cond, message: cmd.message });
-        else c.effects.push(cmd.effect);
+        else if (cmd.type === "effect") c.effects.push(cmd.effect);
+        else errors.push(`${lineNo}行目：[input …] は選択肢には書けません。場面の中に1行で書いてください`);
       }
       referConds(c.showIf, lineNo);
       referConds(c.locks.map((l) => l.cond), lineNo);
-      c.effects.forEach((e) => (assigned.add(e.name), seen.add(e.name)));
+      noteEffects(c.effects, lineNo);
 
       scene().choices.push(c);
       return;
@@ -294,13 +327,15 @@ export function parseBranch(source?: string): BranchStory {
 
     const cond: Cond[] = [];
     const effects: Effect[] = [];
+    const inputs: { name: string; label?: string; fallback?: string }[] = [];
     for (const cmd of head.commands) {
       if (cmd.type === "if") cond.push(cmd.cond);
       else if (cmd.type === "effect") effects.push(cmd.effect);
+      else if (cmd.type === "input") inputs.push(cmd);
       else warnings.push(`${lineNo}行目：[lock …] は選択肢の行でだけ使えます。場面の中では [if …] を使ってください`);
     }
     referConds(cond, lineNo);
-    effects.forEach((e) => (assigned.add(e.name), seen.add(e.name)));
+    noteEffects(effects, lineNo);
 
     const condOrUndef = cond.length ? cond : undefined;
 
@@ -308,6 +343,18 @@ export function parseBranch(source?: string): BranchStory {
       // フラグの変更は書いた位置で起きるので、段落をここで区切る
       flush();
       scene().nodes.push({ kind: "effects", effects, cond: condOrUndef });
+    }
+
+    if (inputs.length) {
+      flush();
+      for (const inp of inputs) {
+        scene().nodes.push({ kind: "input", ...inp, cond: condOrUndef });
+        made(inp.name, "string", lineNo);
+        if (!inputScenes.has(scene().id)) inputScenes.set(scene().id, lineNo);
+      }
+      if (head.rest) {
+        warnings.push(`${lineNo}行目：[input …] と同じ行の文章は、入力欄の下に表示されます。質問の文は [input 名前 "質問"] の "" の中に書けます`);
+      }
     }
 
     let rest = head.rest;
@@ -320,10 +367,10 @@ export function parseBranch(source?: string): BranchStory {
       if (t.commands.length && t.commands.every((c) => c.type === "effect") && t.rest) {
         t.errors.forEach((e) => errors.push(`${lineNo}行目：${e}`));
         lineEffects = t.commands.map((c) => (c as { effect: Effect }).effect);
-        lineEffects.forEach((e) => (assigned.add(e.name), seen.add(e.name)));
+        noteEffects(lineEffects, lineNo);
         rest = t.rest;
       } else if (t.commands.length) {
-        warnings.push(`${lineNo}行目：行末の [if …] [lock …] は選択肢の行でだけ使えます。場面の中では行頭に書いてください（いまは文字として表示されます）`);
+        warnings.push(`${lineNo}行目：行末の [if …] [lock …] [input …] は場面の中では使えません。行頭に書いてください（いまは文字として表示されます）`);
       }
     }
 
@@ -469,7 +516,34 @@ export function parseBranch(source?: string): BranchStory {
     }
   }
 
-  return { start, scenes, flags: [...seen], save, errors, warnings };
+  // 種類の食い違い（同じ変数に数と文字列を入れている、数の変数に has を使っている、など）
+  const LABEL: Record<ValueType, string> = { number: "数", string: "文字列", list: "リスト" };
+  const types: Record<string, ValueType> = {};
+  for (const [name, m] of madeAs) {
+    const kinds = [...m.entries()].sort((a, b) => a[1] - b[1]);
+    types[name] = kinds[0][0];
+    if (kinds.length > 1) {
+      warnings.push(
+        `${kinds[1][1]}行目：「${name}」に${kinds.map(([t, l]) => `${LABEL[t]}（${l}行目）`).join("と")}を入れています。どちらかにそろえてください`
+      );
+    }
+  }
+  for (const u of usedAs) {
+    const t = types[u.name];
+    if (t && t !== u.type && madeAs.get(u.name)?.size === 1) {
+      const how = u.type === "list" ? "has で調べています" : u.type === "string" ? "文字列と比べています" : "数として大小を比べています";
+      warnings.push(`${u.lineNo}行目：「${u.name}」には${LABEL[t]}を入れていますが、${how}。条件がずっと成り立たないかもしれません`);
+    }
+  }
+
+  // 入力欄があるのに選択肢がない場面では、入力した値が使われない
+  for (const [id, lineNo] of inputScenes) {
+    if (!scenes[id]?.choices.length) {
+      warnings.push(`${lineNo}行目：場面「${id}」に入力欄がありますが、選択肢がありません。入力した値は、選択肢を選んだときに入ります`);
+    }
+  }
+
+  return { start, scenes, flags: [...seen], types, save, errors, warnings };
 }
 
 /* --------------------------------------------------------------------------
@@ -545,22 +619,49 @@ export type BranchStep = {
   enter: Vars;
   /** この場面で選んだ選択肢の表示文（通り過ぎた場面にだけある） */
   chosen?: string;
+  /** この場面の入力欄に、読者が入れた値（通り過ぎた場面にだけある） */
+  inputs?: Record<string, string>;
 };
 
-/** 途中保存に記録する、選んだ選択肢の目印 */
-export type BranchPick = { label: string; target: string };
+/** 途中保存に記録する、選んだ選択肢の目印（と、その場面で入力した値） */
+export type BranchPick = { label: string; target: string; inputs?: Record<string, string> };
 
 export function firstPath(story: BranchStory): BranchStep[] {
   return [{ scene: story.start, enter: {} }];
 }
 
-/** 選択肢を選んだあとの道筋 */
-export function advance(path: BranchStep[], choice: BranchChoice, leaving: Vars): BranchStep[] {
+/**
+ * 選択肢を選んだあとの道筋。
+ * inputs はその場面の入力欄の値で、選択肢のフラグの変更より先に変数に入る
+ */
+export function advance(
+  path: BranchStep[],
+  choice: BranchChoice,
+  leaving: Vars,
+  inputs?: Record<string, string>
+): BranchStep[] {
   if (path.length >= MAX_STEPS) return path;
+  const entered = inputs && Object.keys(inputs).length ? inputs : undefined;
   const next = path.slice(0, -1);
-  next.push({ ...path[path.length - 1], chosen: choice.label });
-  next.push({ scene: choice.target, enter: applyEffects(choice.effects, leaving) });
+  next.push({ ...path[path.length - 1], chosen: choice.label, inputs: entered });
+  next.push({ scene: choice.target, enter: applyEffects(choice.effects, { ...leaving, ...entered }) });
   return next;
+}
+
+/**
+ * 場面の入力欄の値を決める。
+ * 空欄なら、[input 名前 "質問" "既定の値"] の既定の値。それもなければ、いまの値のまま
+ */
+export function collectInputs(view: SceneViewItem[], drafts: Record<string, string>, vars: Vars) {
+  const inputs: Record<string, string> = {};
+  for (const { node } of view) {
+    if (node.kind !== "input") continue;
+    const typed = cleanInput(drafts[node.name] ?? "");
+    if (typed) inputs[node.name] = typed;
+    else if (node.fallback) inputs[node.name] = node.fallback;
+    else if (typeof vars[node.name] !== "string") inputs[node.name] = "";
+  }
+  return inputs;
 }
 
 /** ひとつ前に戻ったあとの道筋 */
@@ -578,7 +679,8 @@ export function picksOf(path: BranchStep[]): BranchPick[] {
   for (let i = 0; i < path.length - 1; i++) {
     const label = path[i].chosen;
     if (label === undefined) break;
-    picks.push({ label, target: path[i + 1].scene });
+    const inputs = path[i].inputs;
+    picks.push(inputs ? { label, target: path[i + 1].scene, inputs } : { label, target: path[i + 1].scene });
   }
   return picks;
 }
@@ -598,7 +700,7 @@ export function replay(story: BranchStory, picks: BranchPick[]): BranchStep[] {
     const step = path[path.length - 1];
     const scene = story.scenes[step.scene];
     if (!scene) break;
-    const { after } = runScene(scene, step.enter);
+    const { view, after } = runScene(scene, step.enter);
     const choice = scene.choices.find(
       (c) =>
         c.label === pick.label &&
@@ -607,7 +709,8 @@ export function replay(story: BranchStory, picks: BranchPick[]): BranchStep[] {
         choiceState(c, after).state === "open"
     );
     if (!choice) break;
-    path = advance(path, choice, after);
+    // 入力した値は、いまの台本でその場面にある入力欄の分だけ戻す
+    path = advance(path, choice, after, collectInputs(view, pick.inputs ?? {}, after));
   }
   return path;
 }
