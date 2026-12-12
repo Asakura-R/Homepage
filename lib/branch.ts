@@ -7,6 +7,7 @@ import {
   condUses,
   effectType,
   evalAll,
+  isList,
   takeLeadingCommands,
   takeTrailingCommands,
 } from "./branchLogic";
@@ -57,6 +58,17 @@ import type { Cond, Effect, ValueType, Vars } from "./branchLogic";
    - 場面の中は上から順に処理する（変更より下の行は、変更後の値で判定・表示される）
    - 文字列・リスト・読者の入力（[input 名前 "質問"]）も使える。書き方は lib/branchLogic.ts
 
+   ■ ウィンドウ（本文の上に重ねて開く別の画面）
+   - 「# @持ち物」のように名前の頭に @ を付けた場面はウィンドウになる。物語の流れには入らない
+   - 分岐の先頭に [menu @持ち物 "持ち物"] と書くと、いつでも押せるボタンが選択肢の下に出る
+     （場面の中に書くと、その場面にいる間だけ出る。[if 鞄] [menu …] のように条件も付けられる）
+   - 選択肢の行き先を「@持ち物」にすると、場面を進めずにウィンドウを開く
+   - ウィンドウの中の選択肢の行き先は「@別のウィンドウ」か「閉じる」。
+     [持ち物 -= "回復薬"] [体力 +10] のように変数も変えられる（物語は進まず、歩数も使わない）
+   - [show 持ち物] でリストの中身を一覧にする。「@回復薬」というウィンドウがあれば、品名から開ける。
+     [show 持ち物 "捨てる"] と書くと、品ごとに1つ減らすボタンも付く
+   - ウィンドウで変数を変えても、いまの場面の本文は書き換えない（選択肢だけ新しい値で判定する）
+
    ■ 途中保存
    - 分岐の先頭（最初の場面より前）に [save] だけの行を書くと、その分岐は途中保存される
    - 読者のブラウザに「どの選択肢を選んできたか」を記録し、次に開いたとき続きから表示する
@@ -83,7 +95,18 @@ export type BranchNode =
   | { kind: "image"; src: string; alt: string; caption?: string; cond?: Cond[] }
   | { kind: "effects"; effects: Effect[]; cond?: Cond[] }
   /** 読者の入力欄。入力した値は、この場面で選択肢を選んだときに変数に入る */
-  | { kind: "input"; name: string; label?: string; fallback?: string; cond?: Cond[] };
+  | { kind: "input"; name: string; label?: string; fallback?: string; cond?: Cond[] }
+  /** リストの中身の一覧（[show 持ち物 "捨てる"]） */
+  | { kind: "show"; name: string; discard?: string; cond?: Cond[] };
+
+/** ウィンドウを開くボタン（[menu @持ち物 "持ち物"]） */
+export type BranchMenu = { target: string; label: string; cond?: Cond[]; lineNo?: number };
+
+/** ウィンドウを閉じる選択肢の行き先 */
+export const CLOSE = "閉じる";
+
+/** 名前の頭に @ が付いた場面はウィンドウ */
+export const isWindow = (id: string) => id.startsWith("@");
 
 export type BranchLock = { cond: Cond; message?: string };
 
@@ -102,6 +125,10 @@ export type BranchScene = {
   id: string;
   nodes: BranchNode[];
   choices: BranchChoice[];
+  /** この場面にいる間だけ出す、ウィンドウを開くボタン */
+  menus: BranchMenu[];
+  /** ウィンドウかどうか */
+  window: boolean;
 };
 
 export type BranchStory = {
@@ -113,6 +140,8 @@ export type BranchStory = {
   types: Record<string, ValueType>;
   /** [save] が書かれていれば true。読者のブラウザに途中経過を保存する */
   save: boolean;
+  /** 分岐の先頭に書いた、いつでも出すウィンドウのボタン */
+  menus: BranchMenu[];
   /** 読者に見せると壊れる問題。下書きプレビューでだけ表示する */
   errors: string[];
   /** 動きはするが、たぶん意図と違うもの */
@@ -135,6 +164,9 @@ const SAVE_LINE = /^[\[［]\s*save\s*[\]］]$/i;
 /** 本文より前に書かれた文章を受ける、名前のない最初の場面 */
 const IMPLICIT_START = "はじまり";
 
+/** 全角の「＠」も半角にそろえる */
+const atMark = (id: string) => id.replace(/^＠/, "@");
+
 type Buffer =
   | { kind: "text" | "quote"; lines: BranchLine[] }
   | { kind: "list"; ordered: boolean; items: BranchLine[] };
@@ -155,8 +187,9 @@ export function parseBranch(source?: string): BranchStory {
   const inputScenes = new Map<string, number>(); // 入力欄のある場面 → 行
 
   let save = false;
+  const menus: BranchMenu[] = [];
 
-  const empty = { start: "", scenes, flags: [], types: {}, save, errors, warnings };
+  const empty = { start: "", scenes, flags: [], types: {}, save, menus, errors, warnings };
   if (!source?.trim()) {
     errors.push("分岐の本文が空です");
     return empty;
@@ -229,15 +262,17 @@ export function parseBranch(source?: string): BranchStory {
     return { text: inner.rest, cond };
   };
 
-  const openScene = (id: string, lineNo: number) => {
+  const openScene = (rawId: string, lineNo: number) => {
     flush();
+    const id = atMark(rawId);
+    const fresh = (): BranchScene => ({ id, nodes: [], choices: [], menus: [], window: isWindow(id) });
     if (scenes[id]) {
       errors.push(`${lineNo}行目：場面「${id}」が2回定義されています。名前を変えてください`);
       // 後から書いたほうで上書きせず、別の場面として読み捨てる
-      current = { id, nodes: [], choices: [] };
+      current = fresh();
       return;
     }
-    current = { id, nodes: [], choices: [] };
+    current = fresh();
     scenes[id] = current;
     order.push(id);
   };
@@ -268,6 +303,24 @@ export function parseBranch(source?: string): BranchStory {
       return;
     }
 
+    // 最初の場面より前の [menu …] は、どの場面でも出すボタン
+    if (!current) {
+      const h = takeLeadingCommands(trimmed);
+      if (
+        !h.rest &&
+        h.commands.some((c) => c.type === "menu") &&
+        h.commands.every((c) => c.type === "menu" || c.type === "if")
+      ) {
+        h.errors.forEach((e) => errors.push(`${lineNo}行目：${e}`));
+        const cond = h.commands.flatMap((c) => (c.type === "if" ? [c.cond] : []));
+        referConds(cond, lineNo);
+        for (const c of h.commands) {
+          if (c.type === "menu") menus.push({ target: atMark(c.target), label: c.label, cond: cond.length ? cond : undefined, lineNo });
+        }
+        return;
+      }
+    }
+
     // 場面の名前より前に本文が書かれていたら、名前のない最初の場面として扱う
     if (!current) openScene(IMPLICIT_START, lineNo);
 
@@ -293,7 +346,7 @@ export function parseBranch(source?: string): BranchStory {
         return;
       }
       const label = body.slice(0, sep).trim();
-      const target = body.slice(sep + 1).trim();
+      const target = atMark(body.slice(sep + 1).trim());
       if (!label || !target) {
         errors.push(`${lineNo}行目：選択肢の表示文か行き先が空です`);
         return;
@@ -305,7 +358,7 @@ export function parseBranch(source?: string): BranchStory {
         if (cmd.type === "if") c.showIf.push(cmd.cond);
         else if (cmd.type === "lock") c.locks.push({ cond: cmd.cond, message: cmd.message });
         else if (cmd.type === "effect") c.effects.push(cmd.effect);
-        else errors.push(`${lineNo}行目：[input …] は選択肢には書けません。場面の中に1行で書いてください`);
+        else errors.push(`${lineNo}行目：[${cmd.type} …] は選択肢には書けません。場面の中に1行で書いてください`);
       }
       referConds(c.showIf, lineNo);
       referConds(c.locks.map((l) => l.cond), lineNo);
@@ -328,16 +381,42 @@ export function parseBranch(source?: string): BranchStory {
     const cond: Cond[] = [];
     const effects: Effect[] = [];
     const inputs: { name: string; label?: string; fallback?: string }[] = [];
+    const shows: { name: string; discard?: string }[] = [];
+    const sceneMenus: { target: string; label: string }[] = [];
     for (const cmd of head.commands) {
       if (cmd.type === "if") cond.push(cmd.cond);
       else if (cmd.type === "effect") effects.push(cmd.effect);
       else if (cmd.type === "input") inputs.push(cmd);
+      else if (cmd.type === "show") shows.push(cmd);
+      else if (cmd.type === "menu") sceneMenus.push(cmd);
       else warnings.push(`${lineNo}行目：[lock …] は選択肢の行でだけ使えます。場面の中では [if …] を使ってください`);
     }
     referConds(cond, lineNo);
     noteEffects(effects, lineNo);
 
     const condOrUndef = cond.length ? cond : undefined;
+
+    if (scene().window && effects.length) {
+      warnings.push(`${lineNo}行目：ウィンドウの本文でフラグを変える命令は使えません（開くたびに変わってしまうため無視します）。選択肢に書いてください`);
+      effects.length = 0;
+    }
+    if (scene().window && inputs.length) {
+      errors.push(`${lineNo}行目：ウィンドウの中には入力欄を置けません`);
+      inputs.length = 0;
+    }
+
+    for (const m of sceneMenus) {
+      scene().menus.push({ target: atMark(m.target), label: m.label, cond: condOrUndef, lineNo });
+    }
+
+    if (shows.length) {
+      flush();
+      for (const sh of shows) {
+        scene().nodes.push({ kind: "show", ...sh, cond: condOrUndef });
+        refer([sh.name], lineNo);
+        usedAs.push({ name: sh.name, type: "list", lineNo });
+      }
+    }
 
     if (effects.length) {
       // フラグの変更は書いた位置で起きるので、段落をここで区切る
@@ -470,7 +549,8 @@ export function parseBranch(source?: string): BranchStory {
 
   flush();
 
-  const start = order[0] ?? "";
+  // ウィンドウは物語の流れに入らないので、最初の場面にはならない
+  const start = order.find((id) => !scenes[id].window) ?? "";
 
   // 行き先の確認
   for (const id of order) {
@@ -479,29 +559,41 @@ export function parseBranch(source?: string): BranchStory {
       warnings.push(`場面「${id}」に本文も選択肢もありません`);
     }
     for (const c of s.choices) {
+      const where = `場面「${id}」の選択肢「${plain(c.label)}」`;
+      if (c.target === CLOSE) {
+        if (!s.window) errors.push(`${where}：「${CLOSE}」はウィンドウの中の選択肢でだけ使えます`);
+        continue;
+      }
       if (!scenes[c.target]) {
-        errors.push(`場面「${id}」の選択肢「${plain(c.label)}」の行き先「${c.target}」が見つかりません`);
+        errors.push(`${where}の行き先「${c.target}」が見つかりません`);
+      } else if (s.window && !isWindow(c.target)) {
+        errors.push(`${where}：ウィンドウの中の選択肢の行き先は「@で始まるウィンドウ」か「${CLOSE}」にしてください（物語の場面へは進めません）`);
       }
     }
   }
+  if (scenes[CLOSE]) warnings.push(`「${CLOSE}」という名前の場面があります。ウィンドウを閉じる選択肢と区別できないので、名前を変えてください`);
+  for (const m of [...menus, ...order.flatMap((id) => scenes[id].menus)]) {
+    const where = m.lineNo ? `${m.lineNo}行目：` : "";
+    if (!scenes[m.target]) errors.push(`${where}[menu] で開くウィンドウ「${m.target}」が見つかりません`);
+  }
 
-  // 最初の場面からたどり着けない場面（条件は考えずに、つながりだけを見る）
+  // 最初の場面からたどり着けない場面（条件は考えずに、つながりだけを見る。ウィンドウは数えない）
   const reached = new Set<string>();
   const queue = start ? [start] : [];
   while (queue.length) {
     const id = queue.shift()!;
-    if (reached.has(id) || !scenes[id]) continue;
+    if (reached.has(id) || !scenes[id] || scenes[id].window) continue;
     reached.add(id);
     scenes[id].choices.forEach((c) => queue.push(c.target));
   }
   for (const id of order) {
-    if (!reached.has(id)) {
+    if (!reached.has(id) && !scenes[id].window) {
       warnings.push(`場面「${id}」には、どの選択肢からもたどり着けません`);
     }
   }
 
-  // 結末が1つもないと、読者が永遠に終われない
-  const hasEnding = order.some((id) => reached.has(id) && scenes[id].choices.length === 0);
+  // 結末が1つもないと、読者が永遠に終われない（ウィンドウを開く選択肢は、先へ進む選択肢に数えない）
+  const hasEnding = order.some((id) => reached.has(id) && storyChoices(scenes[id]).length === 0);
   const hasConditional = order.some((id) => scenes[id].choices.some((c) => c.showIf.length));
   if (start && !hasEnding && !hasConditional) {
     warnings.push("結末（選択肢のない場面）がありません。ずっと選び続ける構成になっています");
@@ -543,7 +635,12 @@ export function parseBranch(source?: string): BranchStory {
     }
   }
 
-  return { start, scenes, flags: [...seen], types, save, errors, warnings };
+  return { start, scenes, flags: [...seen], types, save, menus, errors, warnings };
+}
+
+/** 物語を先へ進める選択肢（ウィンドウを開くものを除く） */
+export function storyChoices(scene: BranchScene) {
+  return scene.choices.filter((c) => !isWindow(c.target) && c.target !== CLOSE);
 }
 
 /* --------------------------------------------------------------------------
@@ -621,10 +718,57 @@ export type BranchStep = {
   chosen?: string;
   /** この場面の入力欄に、読者が入れた値（通り過ぎた場面にだけある） */
   inputs?: Record<string, string>;
+  /** この場面にいる間に、ウィンドウで変数を変えた操作（順番どおり） */
+  actions?: BranchAction[];
 };
 
-/** 途中保存に記録する、選んだ選択肢の目印（と、その場面で入力した値） */
-export type BranchPick = { label: string; target: string; inputs?: Record<string, string> };
+/**
+ * ウィンドウでの操作。物語は進めずに、変数だけを変える
+ *   choice:  ウィンドウを開く・切り替える・閉じる選択肢のうち、変数を変えるもの
+ *   discard: [show 持ち物 "捨てる"] のボタンで、品を1つ減らす
+ */
+export type BranchAction =
+  | { t: "choice"; scene: string; label: string; target: string }
+  | { t: "discard"; name: string; item: string };
+
+/** 途中保存に記録する、選んだ選択肢の目印（と、その場面で入力した値・ウィンドウでの操作） */
+export type BranchPick = {
+  label: string;
+  target: string;
+  inputs?: Record<string, string>;
+  actions?: BranchAction[];
+};
+
+/** ウィンドウでの操作を1つ反映する。いまの台本で行えない操作なら null */
+export function applyAction(story: BranchStory, vars: Vars, action: BranchAction): Vars | null {
+  if (action.t === "discard") {
+    const v = vars[action.name];
+    if (!isList(v) || !v.list.some(([k]) => k === action.item)) return null;
+    return applyEffects([{ kind: "pull", name: action.name, item: action.item, count: 1 }], vars);
+  }
+  const scene = story.scenes[action.scene];
+  const choice = scene?.choices.find(
+    (c) =>
+      c.label === action.label &&
+      c.target === action.target &&
+      (isWindow(c.target) || c.target === CLOSE) &&
+      choiceState(c, vars).state === "open"
+  );
+  return choice ? applyEffects(choice.effects, vars) : null;
+}
+
+/** 操作を順に反映する。行えないものは捨てる（保存した記録が台本と合わなくなったとき） */
+export function applyActions(story: BranchStory, vars: Vars, actions: BranchAction[] = []) {
+  const applied: BranchAction[] = [];
+  for (const a of actions) {
+    const next = applyAction(story, vars, a);
+    if (next) {
+      vars = next;
+      applied.push(a);
+    }
+  }
+  return { vars, applied };
+}
 
 export function firstPath(story: BranchStory): BranchStep[] {
   return [{ scene: story.start, enter: {} }];
@@ -669,7 +813,8 @@ export function retreat(path: BranchStep[]): BranchStep[] {
   if (path.length <= 1) return path;
   const next = path.slice(0, -1);
   const last = next[next.length - 1];
-  next[next.length - 1] = { scene: last.scene, enter: last.enter };
+  // 選ぶ前に戻る。その場面でウィンドウを使った分（actions）は残す
+  next[next.length - 1] = { scene: last.scene, enter: last.enter, actions: last.actions };
   return next;
 }
 
@@ -679,8 +824,11 @@ export function picksOf(path: BranchStep[]): BranchPick[] {
   for (let i = 0; i < path.length - 1; i++) {
     const label = path[i].chosen;
     if (label === undefined) break;
-    const inputs = path[i].inputs;
-    picks.push(inputs ? { label, target: path[i + 1].scene, inputs } : { label, target: path[i + 1].scene });
+    const { inputs, actions } = path[i];
+    const pick: BranchPick = { label, target: path[i + 1].scene };
+    if (inputs) pick.inputs = inputs;
+    if (actions?.length) pick.actions = actions;
+    picks.push(pick);
   }
   return picks;
 }
@@ -693,26 +841,41 @@ export function picksOf(path: BranchStep[]): BranchPick[] {
  * 目印に合う選択肢が見つからない（消した・行き先を変えた・条件で押せない）ときは、
  * そこで止める。読者はその場面からもう一度選ぶことになる。
  */
-export function replay(story: BranchStory, picks: BranchPick[]): BranchStep[] {
+export function replay(story: BranchStory, picks: BranchPick[], pending: BranchAction[] = []): BranchStep[] {
   let path = firstPath(story);
-  for (const pick of picks) {
-    if (path.length >= MAX_STEPS) break;
+
+  /** いまの場面でウィンドウを使った分を反映し、その後の変数を返す */
+  const act = (actions: BranchAction[] | undefined) => {
     const step = path[path.length - 1];
     const scene = story.scenes[step.scene];
-    if (!scene) break;
     const { view, after } = runScene(scene, step.enter);
-    const choice = scene.choices.find(
+    const { vars, applied } = applyActions(story, after, actions);
+    if (applied.length) path[path.length - 1] = { ...step, actions: applied };
+    return { scene, view, live: vars };
+  };
+
+  for (const pick of picks) {
+    if (path.length >= MAX_STEPS) break;
+    if (!story.scenes[path[path.length - 1].scene]) break;
+    const { scene, view, live } = act(pick.actions);
+    const choice = storyChoices(scene).find(
       (c) =>
         c.label === pick.label &&
         c.target === pick.target &&
         story.scenes[c.target] !== undefined &&
-        choiceState(c, after).state === "open"
+        choiceState(c, live).state === "open"
     );
     if (!choice) break;
     // 入力した値は、いまの台本でその場面にある入力欄の分だけ戻す
-    path = advance(path, choice, after, collectInputs(view, pick.inputs ?? {}, after));
+    path = advance(path, choice, live, collectInputs(view, pick.inputs ?? {}, live));
   }
+  if (story.scenes[path[path.length - 1].scene]) act(pending);
   return path;
+}
+
+/** いまの場面で、ウィンドウを使った分まで反映した変数（選択肢の判定に使う） */
+export function liveVars(story: BranchStory, step: BranchStep, after: Vars) {
+  return applyActions(story, after, step.actions).vars;
 }
 
 /* --------------------------------------------------------------------------
@@ -722,6 +885,55 @@ export function replay(story: BranchStory, picks: BranchPick[]): BranchStep[] {
 /** 記号を取り除いた素の文字列 */
 export function plain(text: string) {
   return inlineToPlain(parseInline(text).nodes);
+}
+
+/* --------------------------------------------------------------------------
+   文字数（下書きプレビューで表示する）
+   読者に見える文字だけを数える。命令・記号・空白・改行・{=…} の値は数えない
+   -------------------------------------------------------------------------- */
+
+export function countText(text: string) {
+  return [...plain(text).replace(/\s/g, "")].length;
+}
+
+function nodeChars(node: BranchNode): number {
+  switch (node.kind) {
+    case "text":
+    case "quote":
+      return node.lines.reduce((n, l) => n + countText(l.text), 0);
+    case "list":
+      return node.items.reduce((n, l) => n + countText(l.text), 0);
+    case "heading":
+      return countText(node.text);
+    case "image":
+      return node.caption ? countText(node.caption) : 0;
+    case "input":
+      return node.label ? countText(node.label) : 0;
+    default:
+      return 0; // effects・show（中身は変数なので数えない）
+  }
+}
+
+/**
+ * 分岐全体の文字数。条件で出し分ける行は、どちらも数える（原稿の分量）
+ *   body: 場面の本文 / choices: 選択肢の表示文 / scenes: 場面ごとの本文
+ */
+export function countStory(story: BranchStory) {
+  const scenes: [string, number][] = [];
+  let body = 0;
+  let choices = 0;
+  for (const [id, scene] of Object.entries(story.scenes)) {
+    const n = scene.nodes.reduce((sum, node) => sum + nodeChars(node), 0);
+    scenes.push([id, n]);
+    body += n;
+    choices += scene.choices.reduce((sum, c) => sum + countText(c.label), 0);
+  }
+  return { body, choices, total: body + choices, scenes };
+}
+
+/** 実際に表示された分の文字数（今たどった道筋で読んだ量） */
+export function countView(view: SceneViewItem[]) {
+  return view.reduce((sum, { node }) => sum + nodeChars(node), 0);
 }
 
 /** 一覧の抜粋用。最初の場面で、最初に読者に見える文章だけを素の文字列で返す */

@@ -1,10 +1,10 @@
-import type { BranchPick } from "./branch";
+import type { BranchAction, BranchPick } from "./branch";
 
 /* --------------------------------------------------------------------------
    分岐の途中保存
 
    読者のブラウザ（localStorage）に、選んできた選択肢の目印だけを記録する
-   （入力欄がある場面では、読者が入力した値も）。
+   （入力欄がある場面では読者が入力した値も、ウィンドウを使った場面ではその操作も）。
    サーバーには何も送らない。
 
    - [save] を書いた分岐だけが対象（lib/branch.ts）
@@ -25,7 +25,11 @@ type SaveRecord = {
   start: string;
   savedAt: number;
   picks: BranchPick[];
+  /** いまの場面（まだ選んでいない場面）で、ウィンドウを使った操作 */
+  pending?: BranchAction[];
 };
+
+export type SavedProgress = { picks: BranchPick[]; pending: BranchAction[] };
 
 function storage(): Storage | null {
   try {
@@ -50,9 +54,24 @@ function isRecord(x: unknown): x is SaveRecord {
         typeof p === "object" &&
         typeof (p as BranchPick).label === "string" &&
         typeof (p as BranchPick).target === "string" &&
-        validInputs((p as BranchPick).inputs)
-    )
+        validInputs((p as BranchPick).inputs) &&
+        validActions((p as BranchPick).actions)
+    ) &&
+    validActions(r.pending)
   );
+}
+
+/** ウィンドウでの操作（なければよい。あれば決まった形のものだけ） */
+function validActions(x: unknown) {
+  if (x === undefined) return true;
+  if (!Array.isArray(x)) return false;
+  return x.every((a) => {
+    if (!a || typeof a !== "object") return false;
+    const o = a as Record<string, unknown>;
+    if (o.t === "discard") return typeof o.name === "string" && typeof o.item === "string";
+    if (o.t === "choice") return typeof o.scene === "string" && typeof o.label === "string" && typeof o.target === "string";
+    return false;
+  });
 }
 
 /** 入力欄の値（なければよい。あれば 名前 → 文字列 の組だけ） */
@@ -68,7 +87,7 @@ function expired(record: SaveRecord, now: number) {
 }
 
 /** 記録を読む。なければ（期限切れ・壊れている・別の分岐のもの）null */
-export function loadPicks(key: string, start: string): BranchPick[] | null {
+export function loadPicks(key: string, start: string): SavedProgress | null {
   const s = storage();
   if (!s) return null;
   try {
@@ -79,18 +98,19 @@ export function loadPicks(key: string, start: string): BranchPick[] | null {
       s.removeItem(PREFIX + key);
       return null;
     }
-    return record.picks;
+    return { picks: record.picks, pending: record.pending ?? [] };
   } catch {
     return null;
   }
 }
 
-/** 記録する。選んだものがなければ（最初の場面にいる）記録を消す */
-export function savePicks(key: string, start: string, picks: BranchPick[]) {
-  if (!picks.length) return clearPicks(key);
+/** 記録する。選んだものもウィンドウの操作もなければ（最初の場面のまま）記録を消す */
+export function savePicks(key: string, start: string, picks: BranchPick[], pending: BranchAction[] = []) {
+  if (!picks.length && !pending.length) return clearPicks(key);
   const s = storage();
   if (!s) return;
   const record: SaveRecord = { v: VERSION, start, savedAt: Date.now(), picks };
+  if (pending.length) record.pending = pending;
   try {
     s.setItem(PREFIX + key, JSON.stringify(record));
   } catch {

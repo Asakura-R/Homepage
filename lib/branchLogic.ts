@@ -25,6 +25,11 @@
      [持ち物 -= "回復薬"]       1つ減らす。0 になったらリストから消える
      [unset 持ち物]             空にする
 
+   ■ ウィンドウ（本文の上に重ねて開く。書き方は lib/branch.ts）
+     [menu @持ち物 "持ち物"]    いつでも押せる「持ち物」ボタンを出す
+     [show 持ち物]              リストの中身を「回復薬 ×3」のように一覧で出す
+     [show 持ち物 "捨てる"]      品ごとに「捨てる」ボタン（1つ減らす）も付ける
+
    ■ 条件（選択肢、または場面の中の行頭に書く）
      [if 鍵]                     鍵 が ON のとき（文字列は空でないとき、リストは空でないとき）
      [if !鍵]                    鍵 が OFF のとき
@@ -77,7 +82,9 @@ export type Command =
   | { type: "if"; cond: Cond }
   | { type: "lock"; cond: Cond; message?: string }
   | { type: "effect"; effect: Effect }
-  | { type: "input"; name: string; label?: string; fallback?: string };
+  | { type: "input"; name: string; label?: string; fallback?: string }
+  | { type: "menu"; target: string; label: string }
+  | { type: "show"; name: string; discard?: string };
 
 /** 読者が入力できる文字数 */
 export const INPUT_MAX = 20;
@@ -128,6 +135,7 @@ export function normalize(s: string) {
     .replace(/＜/g, "<")
     .replace(/！/g, "!")
     .replace(/＊/g, "*")
+    .replace(/＠/g, "@")
     .replace(/（/g, "(")
     .replace(/）/g, ")")
     .replace(/　/g, " ")
@@ -261,7 +269,7 @@ function parseAtom(s: string, lits: string[]): Cond | { error: string } {
    null は「命令ではない」（ふつうの文字として扱う）
    -------------------------------------------------------------------------- */
 
-const KEYWORD = /^(?:if|lock|set|unset|input)(?:\s|$)/i;
+const KEYWORD = /^(?:if|lock|set|unset|input|menu|show)(?:\s|$)/i;
 
 export function parseCommand(rawInside: string): Command | { error: string } | null {
   const { s: protectedText, lits } = protect(rawInside);
@@ -293,6 +301,20 @@ export function parseCommand(rawInside: string): Command | { error: string } | n
     const label = input[2] !== undefined ? lit(input[2]).trim() : "";
     const fallback = input[3] !== undefined ? cleanInput(lit(input[3])) : "";
     return { type: "input", name: input[1], label: label || undefined, fallback: fallback || undefined };
+  }
+
+  // menu @持ち物 "持ち物" … ウィンドウを開くボタン
+  const menu = s.match(new RegExp(`^menu\\s+(@[^\\s${LIT_OPEN}${LIT_CLOSE}]+)(?:\\s+${LIT})?$`, "i"));
+  if (menu) {
+    const label = menu[2] !== undefined ? lit(menu[2]).trim() : "";
+    return { type: "menu", target: menu[1], label: label || menu[1].slice(1) };
+  }
+
+  // show 持ち物 "捨てる" … リストの中身を一覧で出す（"" は品ごとに付ける、1つ減らすボタンの文字）
+  const show = s.match(new RegExp(`^show\\s+(${NAME})(?:\\s+${LIT})?$`, "i"));
+  if (show) {
+    const discard = show[2] !== undefined ? lit(show[2]).trim() : "";
+    return { type: "show", name: show[1], discard: discard || undefined };
   }
 
   const set = s.match(new RegExp(`^set\\s+(${NAME})$`, "i"));
