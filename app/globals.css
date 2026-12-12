@@ -602,6 +602,144 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 
 .branch-choices button.is-locked::before { content: "×"; }
 
+/* ウィンドウを開く選択肢（物語は進まない）。矢印の代わりに窓の記号 */
+.branch-choices button.is-window::before { content: "□"; }
+
+/* いつでも開けるウィンドウのボタン（[menu @持ち物 "持ち物"]） */
+.branch-menus {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 1.2em 0 0;
+}
+
+.branch-menus button {
+  padding: 5px 14px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--sub);
+  background: var(--surface);
+  border: 0.5px solid var(--rule-strong);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.branch-menus button:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ウィンドウ。本文の上に重ねて開く */
+.branch-window {
+  width: min(600px, calc(100% - 32px));
+  max-height: min(80vh, 760px);
+  padding: 0;
+  color: var(--text);
+  background: var(--bg);
+  border: 0.5px solid var(--rule-strong);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+}
+
+.branch-window::backdrop { background: rgba(27, 30, 34, 0.38); }
+
+/* 開いている間は、後ろのページがスクロールしないように */
+html:has(.branch-window[open]) { overflow: hidden; }
+
+.branch-window-inner { padding: 4px 24px 24px; }
+
+.branch-window-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 -24px 8px;
+  padding: 12px 24px 10px;
+  background: var(--bg);
+  border-bottom: 0.5px solid var(--rule);
+}
+
+.prose .branch-window-title {
+  margin: 0;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  color: var(--sub);
+}
+
+.branch-window-close {
+  width: 32px;
+  height: 32px;
+  font: inherit;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.branch-window-close:hover { color: var(--accent); }
+
+/* スマホでは画面いっぱいに開く */
+@media (max-width: 600px) {
+  .branch-window {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    max-height: none;
+    margin: 0;
+    border: none;
+  }
+  .branch-window-inner { padding: 4px 18px 32px; }
+  .branch-window-head { margin: 0 -18px 8px; padding: 10px 18px; }
+}
+
+/* リストの一覧（[show 持ち物]） */
+.prose .branch-show {
+  list-style: none;
+  margin: 1em 0;
+  padding: 0;
+  border-top: 0.5px solid var(--rule);
+}
+
+.prose .branch-show > li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding: 8px 2px;
+  border-bottom: 0.5px solid var(--rule);
+}
+
+.prose .branch-show > li::before { content: none; }
+
+.branch-show-item {
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  text-align: left;
+  background: none;
+  border: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 0.5px;
+  cursor: pointer;
+}
+
+.branch-show-count { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.branch-show-discard {
+  margin-left: auto;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--sub);
+  background: none;
+  border: 0.5px solid var(--rule-strong);
+  cursor: pointer;
+}
+
+.branch-show-discard:hover { border-color: var(--accent); color: var(--accent); }
+.prose .branch-show-empty { color: var(--muted); }
+
 .branch-lock-reason {
   display: block;
   margin: 2px 0 0 1.6em;
@@ -681,6 +819,10 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
 .branch-debug dd { margin: 0; font-variant-numeric: tabular-nums; color: var(--muted); }
 .branch-debug .is-on dd { color: var(--accent); font-weight: 500; }
 
+/* 場面ごとの文字数（閉じた状態で出す） */
+.branch-debug-scenes { margin-top: 10px; }
+.branch-debug-scenes dl { margin-top: 6px; }
+
 @media (max-width: 820px) {
   .branch-choices button { font-size: 15px; padding: 10px 14px; }
 }
@@ -710,6 +852,20 @@ button { font: inherit; color: inherit; background: none; border: none; cursor: 
   letter-spacing: 0.16em;
   color: var(--accent);
 }
+
+/* 下書きプレビューでだけ出す、記事の文字数 */
+.preview-count {
+  max-width: var(--content-w);
+  margin: -14px 0 24px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--sub);
+}
+
+.preview-count p { margin: 0; }
+.preview-count strong { font-weight: 500; color: var(--heading); font-variant-numeric: tabular-nums; }
+.preview-count-note { color: var(--muted); }
 
 /* プレビューが開けないときの案内 */
 .preview-help p { margin: 0 0 16px; font-size: 15px; line-height: 2; }
