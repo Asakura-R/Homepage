@@ -74,8 +74,10 @@ export function BranchStory({
   /** 開いているウィンドウ（@で始まる場面の名前） */
   const [win, setWin] = useState<string | null>(null);
   const lastRef = useRef<HTMLDivElement>(null);
-  /** 読者が選んだ・戻ったときだけ、新しい場面へ視線を移す（続きを復元したときは動かさない） */
+  /** 読者が選んだ・戻ったときだけ、読み上げの位置を移す（続きを復元したときは動かさない） */
   const moved = useRef(false);
+  /** 「戻る」「最初から」のときだけ、行き先が画面の外なら見えるところまで動かす */
+  const reveal = useRef(false);
 
   // 歩ごとに「表示するもの」「場面を出るときのフラグ」「ウィンドウを使った分まで反映したフラグ」を計算する
   const runs = useMemo(
@@ -106,15 +108,20 @@ export function BranchStory({
     if (restored.length > 1 || pending.length) setPath(restored);
   }, [saveKey, story]);
 
-  // 新しい場面が出たら、そこへ視線と読み上げの位置を移す
+  // 新しい場面が出たら、読み上げとキーボード操作の位置をそこへ移す。
+  // 読んでいたところを見失わないように、選択肢を選んだときは画面をスクロールしない
   useEffect(() => {
     if (!moved.current) return;
     moved.current = false;
     const el = lastRef.current;
     if (!el) return;
-    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    el.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "nearest" });
     el.focus({ preventScroll: true });
+    if (!reveal.current) return;
+    reveal.current = false;
+    // 場面が消えてページが縮むので、戻った先の選択肢が画面外になることがある
+    const target = el.querySelector(".branch-choices") ?? el;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "nearest" });
   }, [path.length]);
 
   const persist = (next: BranchStep[]) => {
@@ -149,9 +156,13 @@ export function BranchStory({
     go(advance(path, choice, leaving, collectInputs(view, drafts, leaving)));
   };
   // 戻ったときは、その場面で入力していた値を入力欄に戻しておく
-  const back = () => go(retreat(path), path[path.length - 2]?.inputs ?? {});
+  const back = () => {
+    reveal.current = true;
+    go(retreat(path), path[path.length - 2]?.inputs ?? {});
+  };
   const restart = () => {
     if (saveKey) clearPicks(saveKey);
+    reveal.current = path.length > 1;
     go(firstPath(story));
   };
 
@@ -231,10 +242,13 @@ export function BranchStory({
               {/* 通り過ぎた場面には、選んだものだけを残す */}
               {!isLast && step.chosen && (
                 <p className="branch-trail">
-                  <span className="sr-only">選んだもの：</span>
-                  <VarsContext.Provider value={vars}>
-                    <Inline text={step.chosen} links={false} />
-                  </VarsContext.Provider>
+                  <Triangle />
+                  <span>
+                    <span className="sr-only">選んだもの：</span>
+                    <VarsContext.Provider value={vars}>
+                      <Inline text={splitTime(step.chosen).text} links={false} />
+                    </VarsContext.Provider>
+                  </span>
                 </p>
               )}
 
@@ -321,30 +335,54 @@ type ShownChoice = { choice: BranchChoice } & ReturnType<typeof choiceState>;
 function ChoiceList({ choices, onChoose }: { choices: ShownChoice[]; onChoose: (c: BranchChoice) => void }) {
   return (
     <ul className="branch-choices" aria-label="選択肢">
-      {choices.map(({ choice, ...state }, k) => (
-        <li key={k}>
-          {state.state === "open" ? (
+      {choices.map(({ choice, ...state }, k) => {
+        const locked = state.state !== "open";
+        const { text, time } = splitTime(choice.label);
+        return (
+          <li key={k}>
             <button
               type="button"
-              className={isWindow(choice.target) ? "is-window" : undefined}
+              className={locked ? "is-locked" : undefined}
+              disabled={locked}
               onClick={() => onChoose(choice)}
             >
-              {/* ボタンの中にリンクは置けないので、リンクは文字だけにする */}
-              <Inline text={choice.label} links={false} />
+              <Triangle outline={locked} />
+              <span className="branch-choice-label">
+                {/* ボタンの中にリンクは置けないので、リンクは文字だけにする */}
+                <Inline text={text} links={false} />
+                {state.state === "locked" && state.message && (
+                  <span className="branch-lock-reason">
+                    <Inline text={state.message} links={false} />
+                  </span>
+                )}
+              </span>
+              {time && <span className="branch-choice-time">{time}</span>}
             </button>
-          ) : (
-            <button type="button" className="is-locked" disabled>
-              <Inline text={choice.label} links={false} />
-              {state.state === "locked" && state.message && (
-                <span className="branch-lock-reason">
-                  <Inline text={state.message} links={false} />
-                </span>
-              )}
-            </button>
-          )}
-        </li>
-      ))}
+          </li>
+        );
+      })}
     </ul>
+  );
+}
+
+/**
+ * 選択肢の末尾に書いた所要時間「(30分)」「（所要時間1時間30分）」は、右端に分けて出す。
+ * 通り過ぎた場面に残す文では省く
+ */
+function splitTime(label: string): { text: string; time?: string } {
+  const m = label.match(/^(.*?\S)\s*[（(]\s*(?:所要時間)?\s*((?:\d+(?:\.\d+)?時間半?)?(?:\d+分)?)\s*[）)]$/);
+  return m && m[2] ? { text: m[1], time: m[2] } : { text: label };
+}
+
+/** 選択肢の頭に置く三角。「▶」の文字は iPhone で絵文字に変わるので、図形で描く */
+function Triangle({ outline = false }: { outline?: boolean }) {
+  return (
+    <svg className="branch-mark" viewBox="0 0 10 12" aria-hidden="true">
+      <path
+        d="M0.5 2.3Q0.5 0.5 2.04 1.44L7.96 5.06Q9.5 6 7.96 6.94L2.04 10.56Q0.5 11.5 0.5 9.7Z"
+        {...(outline ? { fill: "none", stroke: "currentColor", strokeWidth: 1.1 } : { fill: "currentColor" })}
+      />
+    </svg>
   );
 }
 
