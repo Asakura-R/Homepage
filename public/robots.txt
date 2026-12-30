@@ -1,0 +1,12 @@
+# AIの学習に使う収集は断る。検索や、利用者に頼まれてページを開くアクセスは許可する
+User-agent: ClaudeBot
+User-agent: GPTBot
+User-agent: Google-Extended
+User-agent: Applebot-Extended
+User-agent: meta-externalagent
+User-agent: CCBot
+User-agent: Bytespider
+Disallow: /
+
+User-agent: *
+Allow: /
